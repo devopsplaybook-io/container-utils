@@ -72,7 +72,7 @@ jobs:
           WORK=$(mktemp -d)
           cleanup() {
             docker rm -f backup-test >/dev/null 2>&1 || true
-            rm -rf "${WORK}"
+            rm -rf "${WORK}" 2>/dev/null || sudo rm -rf "${WORK}" 2>/dev/null || true
           }
           trap cleanup EXIT
 
@@ -85,10 +85,15 @@ jobs:
             "${COMMON[@]}" -e BACKUP_ROLE=init \
             container-backup-restic:pr
 
-          echo "--- 2. backup role backs up /data ---"
-          printf 'hello backed up\n' > "${WORK}/data/file.txt"
-          mkdir -p "${WORK}/data/lost+found"
-          printf 'junk\n' > "${WORK}/data/lost+found/junk"
+          echo "--- 2. init skips restore when the folder is not empty ---"
+          printf 'local data\n' > "${WORK}/data/file.txt"
+          docker run --rm \
+            -v "${WORK}/data:/data" -v "${WORK}/repo:/repo" \
+            "${COMMON[@]}" -e BACKUP_ROLE=init \
+            container-backup-restic:pr
+          grep -q "local data" "${WORK}/data/file.txt"
+
+          echo "--- 3. backup role backs up /data after the interval ---"
           docker run -d --name backup-test \
             -v "${WORK}/data:/data" -v "${WORK}/repo:/repo" \
             "${COMMON[@]}" -e BACKUP_ROLE=backup -e BACKUP_INTERVAL=1 \
@@ -104,24 +109,17 @@ jobs:
           docker stop -t 10 backup-test
           docker logs backup-test 2>&1 | grep -q "Received termination signal"
 
-          echo "--- 3. init restores the snapshot into an emptied folder ---"
+          echo "--- 4. init restores the snapshot into an emptied folder ---"
           rm -rf "${WORK}/data"
           mkdir -p "${WORK}/data/lost+found"
+          printf 'junk\n' > "${WORK}/data/lost+found/junk"
           docker run --rm \
             -v "${WORK}/data:/data" -v "${WORK}/repo:/repo" \
             "${COMMON[@]}" -e BACKUP_ROLE=init \
             container-backup-restic:pr
           test -f "${WORK}/data/file.txt"
-          grep -q "hello backed up" "${WORK}/data/file.txt"
+          grep -q "local data" "${WORK}/data/file.txt"
           test ! -e "${WORK}/data/lost+found"
-
-          echo "--- 4. init skips restore when the folder is not empty ---"
-          printf 'newer local data\n' > "${WORK}/data/file.txt"
-          docker run --rm \
-            -v "${WORK}/data:/data" -v "${WORK}/repo:/repo" \
-            "${COMMON[@]}" -e BACKUP_ROLE=init \
-            container-backup-restic:pr
-          grep -q "newer local data" "${WORK}/data/file.txt"
 
           echo "--- 5. invalid role fails fast ---"
           if docker run --rm \
