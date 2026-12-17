@@ -6,7 +6,7 @@ WORKDIR /opt/app
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY tsconfig.json ./
+COPY tsconfig.json tsconfig.spec.json ./
 COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
