@@ -4,7 +4,8 @@ A collection of lightweight shell utilities designed to run alongside applicatio
 
 ## Table of Contents
 
-- [container-backup](#container-backup)
+- [container-backup-restic](#container-backup-restic)
+- [container-backup (legacy script)](#container-backup)
   - [Features](#features)
   - [How It Works](#how-it-works)
   - [Environment Variables](#environment-variables)
@@ -13,7 +14,27 @@ A collection of lightweight shell utilities designed to run alongside applicatio
 
 ---
 
+## container-backup-restic
+
+A self-contained container image (restic and the backup script baked in) that
+backs up a data directory and restores it when empty. It replaces running
+`container-backup.sh` downloaded at pod startup:
+
+- **init role** (`BACKUP_ROLE=init`): removes `lost+found` if present, checks
+  whether the target folder is empty and restores the latest snapshot if it is.
+- **backup role** (`BACKUP_ROLE=backup`): waits `BACKUP_INTERVAL` seconds (6h by
+  default), then backs up the target folder every `BACKUP_INTERVAL` seconds.
+
+Docker image: [`devopsplaybookio/container-backup-restic`](https://hub.docker.com/r/devopsplaybookio/container-backup-restic).
+See [container-backup-restic/README.md](./container-backup-restic/README.md) for
+the environment variables, Kubernetes usage and image tags.
+
+---
+
 ## container-backup
+
+> Legacy script, kept for existing deployments. New deployments should use the
+> [container-backup-restic](#container-backup-restic) image.
 
 A POSIX shell script that uses [restic](https://restic.net/) to automatically back up a data directory, restore it when empty, and optionally prune old snapshots to reclaim space.
 

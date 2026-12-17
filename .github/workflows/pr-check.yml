@@ -1,0 +1,180 @@
+name: PR Check
+
+on:
+  pull_request:
+    branches: ["main"]
+
+  workflow_dispatch:
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  version-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fetch main branch
+        run: git fetch --no-tags --depth=1 --force origin main
+
+      - name: Verify version is higher than main
+        run: |
+          set -euo pipefail
+          PR_VERSION=$(jq -r '.version' container-backup-restic/package.json)
+          echo "PR version: ${PR_VERSION}"
+
+          if git cat-file -e FETCH_HEAD:container-backup-restic/package.json 2>/dev/null; then
+            MAIN_VERSION=$(git show FETCH_HEAD:container-backup-restic/package.json | jq -r '.version')
+            echo "Main version: ${MAIN_VERSION}"
+            if [ -z "$MAIN_VERSION" ] || [ "$MAIN_VERSION" = "null" ]; then
+              echo "::error::Could not read the version from the main branch package.json"
+              exit 1
+            fi
+            if [ "$PR_VERSION" = "$MAIN_VERSION" ]; then
+              echo "::error::PR version (${PR_VERSION}) must be higher than main branch version (${MAIN_VERSION}). Please bump the version in container-backup-restic/package.json."
+              exit 1
+            fi
+            HIGHER=$(printf '%s\n%s' "$PR_VERSION" "$MAIN_VERSION" | sort -V | tail -n1)
+            if [ "$HIGHER" != "$PR_VERSION" ]; then
+              echo "::error::PR version (${PR_VERSION}) is lower than main branch version (${MAIN_VERSION}). Please bump the version in container-backup-restic/package.json."
+              exit 1
+            fi
+            echo "Version check passed: ${PR_VERSION} > ${MAIN_VERSION}"
+          else
+            echo "No container-backup-restic/package.json on main yet, accepting first release ${PR_VERSION}"
+          fi
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run ShellCheck
+        run: shellcheck container-backup-restic/container-backup-restic.sh
+
+  container-test:
+    needs: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build container image
+        run: docker build -t container-backup-restic:pr container-backup-restic
+
+      - name: Smoke test init and backup roles
+        run: |
+          set -euo pipefail
+          WORK=$(mktemp -d)
+          cleanup() {
+            docker rm -f backup-test >/dev/null 2>&1 || true
+            rm -rf "${WORK}"
+          }
+          trap cleanup EXIT
+
+          mkdir -p "${WORK}/data" "${WORK}/repo"
+          COMMON=(-e BACKUP_RESTIC_REPO=/repo -e RESTIC_PASSWORD=ci-test-password)
+
+          echo "--- 1. init on empty folder and fresh repo ---"
+          docker run --rm \
+            -v "${WORK}/data:/data" -v "${WORK}/repo:/repo" \
+            "${COMMON[@]}" -e BACKUP_ROLE=init \
+            container-backup-restic:pr
+
+          echo "--- 2. backup role backs up /data ---"
+          printf 'hello backed up\n' > "${WORK}/data/file.txt"
+          mkdir -p "${WORK}/data/lost+found"
+          printf 'junk\n' > "${WORK}/data/lost+found/junk"
+          docker run -d --name backup-test \
+            -v "${WORK}/data:/data" -v "${WORK}/repo:/repo" \
+            "${COMMON[@]}" -e BACKUP_ROLE=backup -e BACKUP_INTERVAL=1 \
+            container-backup-restic:pr
+          for _ in $(seq 1 40); do
+            if docker logs backup-test 2>&1 | grep -q "Finished backup"; then
+              break
+            fi
+            sleep 0.5
+          done
+          docker logs backup-test
+          docker logs backup-test 2>&1 | grep -q "Finished backup"
+          docker stop -t 10 backup-test
+          docker logs backup-test 2>&1 | grep -q "Received termination signal"
+
+          echo "--- 3. init restores the snapshot into an emptied folder ---"
+          rm -rf "${WORK}/data"
+          mkdir -p "${WORK}/data/lost+found"
+          docker run --rm \
+            -v "${WORK}/data:/data" -v "${WORK}/repo:/repo" \
+            "${COMMON[@]}" -e BACKUP_ROLE=init \
+            container-backup-restic:pr
+          test -f "${WORK}/data/file.txt"
+          grep -q "hello backed up" "${WORK}/data/file.txt"
+          test ! -e "${WORK}/data/lost+found"
+
+          echo "--- 4. init skips restore when the folder is not empty ---"
+          printf 'newer local data\n' > "${WORK}/data/file.txt"
+          docker run --rm \
+            -v "${WORK}/data:/data" -v "${WORK}/repo:/repo" \
+            "${COMMON[@]}" -e BACKUP_ROLE=init \
+            container-backup-restic:pr
+          grep -q "newer local data" "${WORK}/data/file.txt"
+
+          echo "--- 5. invalid role fails fast ---"
+          if docker run --rm \
+            -v "${WORK}/data:/data" -v "${WORK}/repo:/repo" \
+            "${COMMON[@]}" -e BACKUP_ROLE=invalid \
+            container-backup-restic:pr; then
+            echo "::error::invalid BACKUP_ROLE should have failed"
+            exit 1
+          fi
+
+          echo "Smoke test passed"
+
+  publish:
+    needs: [version-check, container-test]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+
+      - name: Build and push PR image
+        env:
+          DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          APP_DIR="container-backup-restic"
+          SERVICE_NAME=$(jq -r '.name' "${APP_DIR}/package.json")
+          IMAGE="${DOCKER_HUB_USERNAME}/${SERVICE_NAME}"
+
+          PR_TAG="${PR_NUMBER}"
+          case "${PR_TAG}" in
+            '' | *[!0-9]*) PR_TAG="manual-${GITHUB_SHA::7}" ;;
+          esac
+
+          echo "Building ${IMAGE}:beta-pr-${PR_TAG} and ${IMAGE}:beta"
+          docker buildx build \
+            --platform linux/arm64/v8,linux/amd64 \
+            --push \
+            -f "${APP_DIR}/Dockerfile" \
+            --label "org.opencontainers.image.revision=${PR_HEAD_SHA:-${GITHUB_SHA}}" \
+            -t "${IMAGE}:beta-pr-${PR_TAG}" \
+            -t "${IMAGE}:beta" \
+            "${APP_DIR}"
