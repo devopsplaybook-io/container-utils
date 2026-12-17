@@ -2,8 +2,10 @@
 
 Container image that backs up a data directory to a [restic](https://restic.net/)
 repository and restores it when the directory is empty. It replaces the legacy
-`container-backup.sh` script fetched at pod startup: the restic binary and the
-script are baked into the image, so pods no longer download anything at runtime.
+`container-backup.sh` script fetched at pod startup: the restic binary, the
+script and a small TypeScript entrypoint are baked into the image, so pods no
+longer download anything at runtime. The entrypoint wraps the bash script and
+exports its logs and lifecycle metrics over OpenTelemetry.
 
 The image is published on Docker Hub as
 [`devopsplaybookio/container-backup-restic`](https://hub.docker.com/r/devopsplaybookio/container-backup-restic).
@@ -48,13 +50,71 @@ legacy `BACKUP_DO_PROCESS`, `BACKUP_DO_RESTORE`, `BACKUP_DO_START_DELAY` and
 `BACKUP_DO_LOOP_FREQUENCY` variables are not read: the role now comes from
 `BACKUP_ROLE` and the timing from `BACKUP_INTERVAL`.
 
+## OpenTelemetry
+
+The container entrypoint is a TypeScript service built on
+[`@devopsplaybook.io/otel-utils`](https://www.npmjs.com/package/@devopsplaybook.io/otel-utils),
+the same OpenTelemetry standardisation used by the other applications. It runs
+the bash script as a child process, reads structured log/lifecycle events from a
+dedicated pipe and restic's stdout/stderr, and exports them to the OTLP HTTP
+collector. Messages are still mirrored to stdout/stderr by default.
+
+The cluster-standard variables from the `didiercloud-otel-common-local` Secret
+are supported directly:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `OPENTELEMETRY_COLLECTOR_HTTP_LOGS` | _(empty)_ | OTLP HTTP logs endpoint; no log export when empty |
+| `OPENTELEMETRY_COLLECTOR_HTTP_METRICS` | _(empty)_ | OTLP HTTP metrics endpoint; no metric export when empty |
+| `OPENTELEMETRY_COLLECT_AUTHORIZATION_HEADER` | _(empty)_ | Bare bearer token sent as `Authorization: Bearer <token>` |
+| `OPENTELEMETRY_COLLECTOR_EXPORT_LOGS_INTERVAL_SECONDS` | `60` | Log batch export interval |
+| `OPENTELEMETRY_COLLECTOR_EXPORT_METRICS_INTERVAL_SECONDS` | `60` | Metric export interval |
+| `OPENTELEMETRY_COLLECTOR_HTTP_TIMEOUT_MILLIS` | `10000` | OTLP HTTP timeout |
+| `OPENTELEMETRY_COLLECTOR_HTTP_COMPRESSION` | `none` | `none` or `gzip` |
+| `OPENTELEMETRY_COLLECTOR_HTTP_HEADERS` | _(empty)_ | JSON object of extra HTTP headers |
+| `OPENTELEMETRY_CONSOLE_LOG_MODE` | `always` | `always`, `fallback` or `never` |
+| `OPENTELEMETRY_LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn` or `error` |
+| `OPENTELEMETRY_DIAG_LOG_LEVEL` | `none` | OpenTelemetry SDK diagnostics level |
+| `OPENTELEMETRY_RESOURCE_ATTRIBUTES` | _(empty)_ | JSON object of extra resource attributes |
+| `SERVICE_ID` | `container-backup-restic` | Service name and metric prefix |
+| `VERSION` | image `package.json` version | Service version |
+| `SERVICE_INSTANCE_ID` / `DEPLOYMENT_ENVIRONMENT_NAME` | _(empty)_ | Optional resource identity attributes |
+
+Standard OpenTelemetry fallbacks are also read when the matching
+`OPENTELEMETRY_*` variable is not set: `OTEL_SERVICE_NAME`,
+`OTEL_EXPORTER_OTLP_ENDPOINT` (the `/v1/logs` and `/v1/metrics` paths are
+appended), `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`
+(comma-separated `key=value` pairs), `OTEL_RESOURCE_ATTRIBUTES`,
+`OTEL_EXPORTER_OTLP_TIMEOUT` and `OTEL_EXPORTER_OTLP_COMPRESSION`.
+
+### Metrics
+
+Metric names are prefixed with `<SERVICE_ID>.` (default
+`container-backup-restic.`). Duration histograms are in seconds.
+
+| Metric | Type | Attributes | Description |
+| --- | --- | --- | --- |
+| `backup.count` | counter | `result` (`success` / `failure`) | Completed backup runs |
+| `backup.duration` | histogram (s) | `result` | Duration of backup runs |
+| `cleanup.count` | counter | `result` (`success` / `failure`) | Completed cleanup runs |
+| `cleanup.duration` | histogram (s) | `result` | Duration of cleanup runs |
+| `restore.count` | counter | `result` (`success` / `failure` / `skipped`), `reason` (`folder_not_empty` / `no_snapshot`) on skipped | Restore attempts and skips |
+| `restore.duration` | histogram (s) | `result` (`success` / `failure`) | Duration of restore runs |
+
+### Logs
+
+Every script message is exported as a log record with attributes `log.module=backup`,
+`backup.role` (resolved role), `source=script`; restic stdout/stderr lines are
+exported with `source=restic` and `stream=stdout|stderr`.
+
 ## Usage: Kubernetes
 
 ```yaml
 spec:
   initContainers:
     - name: backup-restic-init
-      image: devopsplaybookio/container-backup-restic:0.1.0
+      image: devopsplaybookio/container-backup-restic:0.2.0
       imagePullPolicy: IfNotPresent
       env:
         - name: BACKUP_ROLE
@@ -62,6 +122,8 @@ spec:
       envFrom:
         - secretRef:
             name: didiercloud-application-backup-my-app
+        - secretRef:
+            name: didiercloud-otel-common-local
       volumeMounts:
         - name: pod-volume
           mountPath: /data
@@ -69,7 +131,7 @@ spec:
     - name: my-application
       # ...
     - name: backup-restic-backup
-      image: devopsplaybookio/container-backup-restic:0.1.0
+      image: devopsplaybookio/container-backup-restic:0.2.0
       imagePullPolicy: IfNotPresent
       env:
         - name: BACKUP_ROLE
@@ -77,6 +139,8 @@ spec:
       envFrom:
         - secretRef:
             name: didiercloud-application-backup-my-app
+        - secretRef:
+            name: didiercloud-otel-common-local
       volumeMounts:
         - name: pod-volume
           mountPath: /data
@@ -102,14 +166,14 @@ docker run --rm \
   -e RESTIC_PASSWORD=change-me \
   -e BACKUP_INTERVAL=60 \
   -v "$(pwd)/repo:/repo" \
-  devopsplaybookio/container-backup-restic:0.1.0
+  devopsplaybookio/container-backup-restic:0.2.0
 ```
 
 ## Image tags
 
 Tags follow the version in [`package.json`](./package.json):
 
-- `0.1.0` — exact version, built from `main` only (use this one, with
+- `0.2.0` — exact version, built from `main` only (use this one, with
   `imagePullPolicy: IfNotPresent`; do not use `latest` or `beta` in clusters)
 - `<major>.<minor>`, `<major>`, `latest` — aliases of the latest release
 - `beta` — mutable build from pull requests and `main`
@@ -120,13 +184,17 @@ Images are multi-architecture: `linux/amd64` and `linux/arm64/v8`.
 ## Building
 
 ```bash
-docker build -t devopsplaybookio/container-backup-restic:0.1.0 .
+docker build -t devopsplaybookio/container-backup-restic:0.2.0 .
 ```
+
+The image build compiles the TypeScript entrypoint in a Node 22 stage and ships
+`restic`, `jq`, `bash` and Node 22 in the runtime stage.
 
 GitHub Actions workflows in [`.github/workflows`](../.github/workflows):
 
 - `main-build.yml` — on push to `main`, builds and pushes the release tags
   (`<version>`, `<major>.<minor>`, `<major>`, `latest`, `beta`)
 - `pr-check.yml` — on pull request, checks the version bump, lints the script,
-  runs a build/backup/restore smoke test and pushes the `beta-pr-<number>` and
-  `beta` tags
+  builds/lints/tests the TypeScript wrapper, runs a build/backup/restore smoke
+  test with OpenTelemetry export assertions and pushes the `beta-pr-<number>`
+  and `beta` tags

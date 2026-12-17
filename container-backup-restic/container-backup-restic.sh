@@ -1,13 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+event_stream_enabled() {
+  [ -n "${BACKUP_EVENT_FD:-}" ] || return 1
+  { : >&"${BACKUP_EVENT_FD}"; } 2>/dev/null
+}
+
+emit_log() {
+  local level="$1"
+  local message="$2"
+  if event_stream_enabled && command -v jq >/dev/null 2>&1; then
+    jq -cn --arg kind "log" --arg level "${level}" --arg message "${message}" \
+      '{kind:$kind, level:$level, message:$message}' >&"${BACKUP_EVENT_FD}" || true
+  elif [ "${level}" = "error" ]; then
+    echo "($(date '+%Y-%m-%d %H:%M:%S')) ERROR - ${message}"
+  else
+    echo "($(date '+%Y-%m-%d %H:%M:%S')) ${message}"
+  fi
+}
+
 log() {
-  echo "($(date '+%Y-%m-%d %H:%M:%S')) $1"
+  emit_log info "$1"
+}
+
+log_error() {
+  emit_log error "$1"
 }
 
 fail() {
-  log "ERROR - $1"
+  log_error "$1"
   exit 1
+}
+
+emit_event() {
+  local event="$1"
+  local data="${2-}"
+  [ -n "${data}" ] || data='{}'
+  if event_stream_enabled && command -v jq >/dev/null 2>&1; then
+    jq -cn --arg kind "event" --arg event "${event}" --argjson data "${data}" \
+      '{kind:$kind, event:$event, data:$data}' >&"${BACKUP_EVENT_FD}" || true
+  fi
 }
 
 BACKUP_FOLDER="${BACKUP_FOLDER:-/data}"
@@ -89,6 +121,7 @@ run_init() {
 
   if [ -n "$(ls -A "${BACKUP_FOLDER}")" ]; then
     log "Backup folder is not empty, skipping restore"
+    emit_event restore_skipped '{"reason":"folder_not_empty"}'
     return 0
   fi
 
@@ -99,10 +132,17 @@ run_init() {
   snapshots="$(restic_run snapshots --json)"
   if printf '%s' "${snapshots}" | jq -e 'length > 0' >/dev/null; then
     log "Restoring latest snapshot"
-    restic_run restore latest --target "${BACKUP_FOLDER}"
-    log "Snapshot restored"
+    emit_event restore_started
+    if restic_run restore latest --target "${BACKUP_FOLDER}"; then
+      log "Snapshot restored"
+      emit_event restore_finished '{"result":"success"}'
+    else
+      emit_event restore_finished '{"result":"failure"}'
+      fail "Restore failed"
+    fi
   else
     log "No snapshot to restore"
+    emit_event restore_skipped '{"reason":"no_snapshot"}'
   fi
 }
 
@@ -117,16 +157,28 @@ run_backup() {
     log "Removing stale locks"
     restic_run unlock || true
     log "Starting backup"
-    restic_run backup --group-by paths . || true
-    log "Finished backup"
+    emit_event backup_started
+    if restic_run backup --group-by paths .; then
+      log "Finished backup"
+      emit_event backup_finished '{"result":"success"}'
+    else
+      log_error "Backup failed"
+      emit_event backup_finished '{"result":"failure"}'
+    fi
 
     if [ "${BACKUP_DO_CLEANUP}" = "Y" ]; then
       log "Starting cleanup (keep last ${BACKUP_CLEANUP_KEEP_COUNT}, remove older than ${BACKUP_CLEANUP_AGE_DAYS} days)"
-      restic_run forget --group-by paths \
+      emit_event cleanup_started
+      if restic_run forget --group-by paths \
         --keep-last "${BACKUP_CLEANUP_KEEP_COUNT}" \
         --keep-within "${BACKUP_CLEANUP_AGE_DAYS}d" \
-        --prune || true
-      log "Finished cleanup"
+        --prune; then
+        log "Finished cleanup"
+        emit_event cleanup_finished '{"result":"success"}'
+      else
+        log_error "Cleanup failed"
+        emit_event cleanup_finished '{"result":"failure"}'
+      fi
     fi
 
     log "Next backup in ${BACKUP_INTERVAL}s"

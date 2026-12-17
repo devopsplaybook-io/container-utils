@@ -57,8 +57,35 @@ jobs:
       - name: Run ShellCheck
         run: shellcheck container-backup-restic/container-backup-restic.sh
 
+  typescript-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: container-backup-restic
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: container-backup-restic/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test
+        run: npm test
+
   container-test:
-    needs: shellcheck
+    needs: [shellcheck, typescript-test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -70,14 +97,47 @@ jobs:
         run: |
           set -euo pipefail
           WORK=$(mktemp -d)
+          OTEL_SERVER_PID=""
           cleanup() {
             docker rm -f backup-test >/dev/null 2>&1 || true
+            if [ -n "${OTEL_SERVER_PID}" ]; then
+              kill "${OTEL_SERVER_PID}" 2>/dev/null || true
+              wait "${OTEL_SERVER_PID}" 2>/dev/null || true
+            fi
             rm -rf "${WORK}" 2>/dev/null || sudo rm -rf "${WORK}" 2>/dev/null || true
           }
           trap cleanup EXIT
 
-          mkdir -p "${WORK}/data" "${WORK}/repo"
-          COMMON=(-e BACKUP_RESTIC_REPO=/repo -e RESTIC_PASSWORD=ci-test-password)
+          mkdir -p "${WORK}/data" "${WORK}/repo" "${WORK}/otel"
+          COMMON=(
+            --network host
+            -e BACKUP_RESTIC_REPO=/repo
+            -e RESTIC_PASSWORD=ci-test-password
+            -e OPENTELEMETRY_COLLECTOR_HTTP_LOGS=http://127.0.0.1:4318/v1/logs
+            -e OPENTELEMETRY_COLLECTOR_HTTP_METRICS=http://127.0.0.1:4318/v1/metrics
+            -e OPENTELEMETRY_COLLECT_AUTHORIZATION_HEADER=ci-otel-token
+            -e OPENTELEMETRY_COLLECTOR_HTTP_COMPRESSION=none
+            -e OPENTELEMETRY_CONSOLE_LOG_MODE=always
+            -e OPENTELEMETRY_COLLECTOR_EXPORT_LOGS_INTERVAL_SECONDS=1
+            -e OPENTELEMETRY_COLLECTOR_EXPORT_METRICS_INTERVAL_SECONDS=1
+          )
+
+          node container-backup-restic/tests/otlp-capture-server.mjs 4318 "${WORK}/otel" \
+            > "${WORK}/otel-server.log" 2>&1 &
+          OTEL_SERVER_PID=$!
+          OTEL_READY=0
+          for _ in $(seq 1 50); do
+            if curl -fsS -o /dev/null http://127.0.0.1:4318/; then
+              OTEL_READY=1
+              break
+            fi
+            sleep 0.1
+          done
+          if [ "${OTEL_READY}" != "1" ]; then
+            echo "::error::OTLP capture server did not start"
+            cat "${WORK}/otel-server.log"
+            exit 1
+          fi
 
           echo "--- 1. init on empty folder and fresh repo ---"
           docker run --rm \
@@ -99,13 +159,14 @@ jobs:
             "${COMMON[@]}" -e BACKUP_ROLE=backup -e BACKUP_INTERVAL=1 \
             container-backup-restic:pr
           for _ in $(seq 1 40); do
-            if docker logs backup-test 2>&1 | grep -q "Finished backup"; then
+            if docker logs backup-test 2>&1 | grep -q "Finished cleanup"; then
               break
             fi
             sleep 0.5
           done
           docker logs backup-test
           docker logs backup-test 2>&1 | grep -q "Finished backup"
+          docker logs backup-test 2>&1 | grep -q "Finished cleanup"
           docker stop -t 10 backup-test
           docker logs backup-test 2>&1 | grep -q "Received termination signal"
 
@@ -129,6 +190,44 @@ jobs:
             echo "::error::invalid BACKUP_ROLE should have failed"
             exit 1
           fi
+
+          echo "--- 6. OpenTelemetry logs, metrics and auth header were exported ---"
+          kill "${OTEL_SERVER_PID}" 2>/dev/null || true
+          wait "${OTEL_SERVER_PID}" 2>/dev/null || true
+          OTEL_SERVER_PID=""
+          ls "${WORK}"/otel/*-logs.body >/dev/null
+          ls "${WORK}"/otel/*-metrics.body >/dev/null
+          for needle in \
+            "Finished backup" \
+            "Received termination signal" \
+            "Snapshot restored" \
+            "BACKUP_ROLE must be"; do
+            if ! grep -aqF "${needle}" "${WORK}"/otel/*-logs.body; then
+              echo "::error::exported logs are missing: ${needle}"
+              exit 1
+            fi
+          done
+          for needle in \
+            "container-backup-restic.backup.count" \
+            "container-backup-restic.backup.duration" \
+            "container-backup-restic.cleanup.count" \
+            "container-backup-restic.cleanup.duration" \
+            "container-backup-restic.restore.count" \
+            "container-backup-restic.restore.duration" \
+            "no_snapshot" \
+            "folder_not_empty" \
+            "success"; do
+            if ! grep -aqF "${needle}" "${WORK}"/otel/*-metrics.body; then
+              echo "::error::exported metrics are missing: ${needle}"
+              exit 1
+            fi
+          done
+          for meta in "${WORK}"/otel/*.meta.json; do
+            if ! jq -e '.headers.authorization == "Bearer ci-otel-token"' "${meta}" >/dev/null; then
+              echo "::error::missing bearer token on an exported request: ${meta}"
+              exit 1
+            fi
+          done
 
           echo "Smoke test passed"
 

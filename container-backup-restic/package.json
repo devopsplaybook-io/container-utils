@@ -1,7 +1,28 @@
 {
   "name": "container-backup-restic",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Restic backup and restore container for Kubernetes init containers and sidecars",
   "license": "MIT",
-  "private": true
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc && tsc -p tsconfig.spec.json --noEmit",
+    "lint": "oxlint src",
+    "test": "jest --coverage --runInBand"
+  },
+  "dependencies": {
+    "@devopsplaybook.io/otel-utils": "^1.22.0",
+    "@opentelemetry/api": "^1.10.0"
+  },
+  "devDependencies": {
+    "@swc/core": "^1.16.2",
+    "@swc/jest": "^0.2.39",
+    "@types/jest": "^30.0.0",
+    "@types/node": "^26.6.2",
+    "jest": "^30.5.2",
+    "oxlint": "^1.83.0",
+    "typescript": "^7.0.2"
+  }
 }

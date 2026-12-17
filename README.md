@@ -24,6 +24,10 @@ backs up a data directory and restores it when empty. It replaces running
   whether the target folder is empty and restores the latest snapshot if it is.
 - **backup role** (`BACKUP_ROLE=backup`): waits `BACKUP_INTERVAL` seconds (6h by
   default), then backs up the target folder every `BACKUP_INTERVAL` seconds.
+- **OpenTelemetry**: a small TypeScript wrapper runs the script, forwards its
+  logs and restic output, and exports backup/cleanup/restore count and duration
+  metrics using the cluster-standard `OPENTELEMETRY_*` variables
+  (`didiercloud-otel-common-local` Secret).
 
 Docker image: [`devopsplaybookio/container-backup-restic`](https://hub.docker.com/r/devopsplaybookio/container-backup-restic).
 See [container-backup-restic/README.md](./container-backup-restic/README.md) for
