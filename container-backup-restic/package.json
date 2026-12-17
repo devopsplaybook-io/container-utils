@@ -1,0 +1,7 @@
+{
+  "name": "container-backup-restic",
+  "version": "0.1.0",
+  "description": "Restic backup and restore container for Kubernetes init containers and sidecars",
+  "license": "MIT",
+  "private": true
+}
