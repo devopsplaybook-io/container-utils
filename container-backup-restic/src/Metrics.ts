@@ -10,8 +10,8 @@ export const DURATION_BUCKETS_SECONDS = [
 ];
 
 export interface OperationMetricsInterface {
-  recordBackup(result: OperationResult, durationSeconds?: number): void;
-  recordCleanup(result: OperationResult, durationSeconds?: number): void;
+  recordBackup(result: OperationResult): void;
+  recordCleanup(result: OperationResult): void;
   recordRestore(
     result: RestoreResult,
     durationSeconds?: number,
@@ -21,9 +21,7 @@ export interface OperationMetricsInterface {
 
 export class OperationMetrics implements OperationMetricsInterface {
   private readonly backupCount: Counter;
-  private readonly backupDuration: Histogram;
   private readonly cleanupCount: Counter;
-  private readonly cleanupDuration: Histogram;
   private readonly restoreCount: Counter;
   private readonly restoreDuration: Histogram;
 
@@ -31,18 +29,8 @@ export class OperationMetrics implements OperationMetricsInterface {
     this.backupCount = meter.createCounter("backup.count", {
       description: "Number of completed restic backup runs",
     });
-    this.backupDuration = meter.createHistogram("backup.duration", {
-      description: "Duration of restic backup runs in seconds",
-      unit: "s",
-      advice: { explicitBucketBoundaries: DURATION_BUCKETS_SECONDS },
-    });
     this.cleanupCount = meter.createCounter("cleanup.count", {
       description: "Number of completed restic cleanup runs",
-    });
-    this.cleanupDuration = meter.createHistogram("cleanup.duration", {
-      description: "Duration of restic cleanup runs in seconds",
-      unit: "s",
-      advice: { explicitBucketBoundaries: DURATION_BUCKETS_SECONDS },
     });
     this.restoreCount = meter.createCounter("restore.count", {
       description:
@@ -55,23 +43,12 @@ export class OperationMetrics implements OperationMetricsInterface {
     });
   }
 
-  public recordBackup(result: OperationResult, durationSeconds?: number): void {
-    const attributes = { result };
-    this.backupCount.add(1, attributes);
-    if (durationSeconds !== undefined) {
-      this.backupDuration.record(durationSeconds, attributes);
-    }
+  public recordBackup(result: OperationResult): void {
+    this.backupCount.add(1, { result });
   }
 
-  public recordCleanup(
-    result: OperationResult,
-    durationSeconds?: number,
-  ): void {
-    const attributes = { result };
-    this.cleanupCount.add(1, attributes);
-    if (durationSeconds !== undefined) {
-      this.cleanupDuration.record(durationSeconds, attributes);
-    }
+  public recordCleanup(result: OperationResult): void {
+    this.cleanupCount.add(1, { result });
   }
 
   public recordRestore(
@@ -90,8 +67,6 @@ export class OperationMetrics implements OperationMetricsInterface {
   }
 }
 
-type OperationName = "backup" | "cleanup" | "restore";
-
 function normalizeResult(value: unknown): OperationResult {
   return value === "success" ? "success" : "failure";
 }
@@ -104,7 +79,7 @@ function optionalDuration(value: number | undefined): number | undefined {
 }
 
 export class OperationTracker {
-  private readonly startedAt: Partial<Record<OperationName, number>> = {};
+  private restoreStartedAt: number | undefined;
 
   constructor(
     private readonly metrics: OperationMetricsInterface,
@@ -120,49 +95,34 @@ export class OperationTracker {
     }
     const data = event.data ?? {};
     switch (event.event) {
-      case "backup_started":
-        this.startedAt.backup = now;
-        break;
       case "backup_finished":
-        this.metrics.recordBackup(
-          normalizeResult(data.result),
-          this.durationSinceStart("backup", now),
-        );
-        break;
-      case "cleanup_started":
-        this.startedAt.cleanup = now;
+        this.metrics.recordBackup(normalizeResult(data.result));
         break;
       case "cleanup_finished":
-        this.metrics.recordCleanup(
-          normalizeResult(data.result),
-          this.durationSinceStart("cleanup", now),
-        );
+        this.metrics.recordCleanup(normalizeResult(data.result));
         break;
       case "restore_started":
-        this.startedAt.restore = now;
+        this.restoreStartedAt = now;
         break;
       case "restore_finished":
         this.metrics.recordRestore(
           normalizeResult(data.result),
-          this.durationSinceStart("restore", now),
+          this.takeRestoreDuration(now),
         );
         break;
       case "restore_skipped": {
         const reason =
           typeof data.reason === "string" ? data.reason : undefined;
-        delete this.startedAt.restore;
+        this.restoreStartedAt = undefined;
         this.metrics.recordRestore("skipped", undefined, reason);
         break;
       }
     }
   }
 
-  private durationSinceStart(
-    operation: OperationName,
-    now: number,
-  ): number | undefined {
-    const startedAt = this.startedAt[operation];
-    delete this.startedAt[operation];
+  private takeRestoreDuration(now: number): number | undefined {
+    const startedAt = this.restoreStartedAt;
+    this.restoreStartedAt = undefined;
     if (startedAt === undefined) {
       return undefined;
     }
