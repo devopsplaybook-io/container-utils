@@ -209,9 +209,7 @@ jobs:
           done
           for needle in \
             "container-backup-restic.backup.count" \
-            "container-backup-restic.backup.duration" \
             "container-backup-restic.cleanup.count" \
-            "container-backup-restic.cleanup.duration" \
             "container-backup-restic.restore.count" \
             "container-backup-restic.restore.duration" \
             "no_snapshot" \

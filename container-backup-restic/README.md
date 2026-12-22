@@ -91,14 +91,12 @@ appended), `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`,
 ### Metrics
 
 Metric names are prefixed with `<SERVICE_ID>.` (default
-`container-backup-restic.`). Duration histograms are in seconds.
+`container-backup-restic.`). The `restore.duration` histogram is in seconds.
 
 | Metric | Type | Attributes | Description |
 | --- | --- | --- | --- |
 | `backup.count` | counter | `result` (`success` / `failure`) | Completed backup runs |
-| `backup.duration` | histogram (s) | `result` | Duration of backup runs |
 | `cleanup.count` | counter | `result` (`success` / `failure`) | Completed cleanup runs |
-| `cleanup.duration` | histogram (s) | `result` | Duration of cleanup runs |
 | `restore.count` | counter | `result` (`success` / `failure` / `skipped`), `reason` (`folder_not_empty` / `no_snapshot`) on skipped | Restore attempts and skips |
 | `restore.duration` | histogram (s) | `result` (`success` / `failure`) | Duration of restore runs |
 
@@ -114,7 +112,7 @@ exported with `source=restic` and `stream=stdout|stderr`.
 spec:
   initContainers:
     - name: backup-restic-init
-      image: devopsplaybookio/container-backup-restic:0.2.0
+      image: devopsplaybookio/container-backup-restic:0.3.0
       imagePullPolicy: IfNotPresent
       env:
         - name: BACKUP_ROLE
@@ -131,7 +129,7 @@ spec:
     - name: my-application
       # ...
     - name: backup-restic-backup
-      image: devopsplaybookio/container-backup-restic:0.2.0
+      image: devopsplaybookio/container-backup-restic:0.3.0
       imagePullPolicy: IfNotPresent
       env:
         - name: BACKUP_ROLE
@@ -166,14 +164,14 @@ docker run --rm \
   -e RESTIC_PASSWORD=change-me \
   -e BACKUP_INTERVAL=60 \
   -v "$(pwd)/repo:/repo" \
-  devopsplaybookio/container-backup-restic:0.2.0
+  devopsplaybookio/container-backup-restic:0.3.0
 ```
 
 ## Image tags
 
 Tags follow the version in [`package.json`](./package.json):
 
-- `0.2.0` — exact version, built from `main` only (use this one, with
+- `0.3.0` — exact version, built from `main` only (use this one, with
   `imagePullPolicy: IfNotPresent`; do not use `latest` or `beta` in clusters)
 - `<major>.<minor>`, `<major>`, `latest` — aliases of the latest release
 - `beta` — mutable build from pull requests and `main`
@@ -184,7 +182,7 @@ Images are multi-architecture: `linux/amd64` and `linux/arm64/v8`.
 ## Building
 
 ```bash
-docker build -t devopsplaybookio/container-backup-restic:0.2.0 .
+docker build -t devopsplaybookio/container-backup-restic:0.3.0 .
 ```
 
 The image build compiles the TypeScript entrypoint in a Node 22 stage and ships

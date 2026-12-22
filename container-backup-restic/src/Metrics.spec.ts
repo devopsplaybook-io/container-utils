@@ -66,7 +66,7 @@ function createFakeMeter(): {
 }
 
 describe("OperationMetrics", () => {
-  it("registers counters and second-based duration histograms", () => {
+  it("registers counters and the restore duration histogram", () => {
     const { meter, counters, histograms } = createFakeMeter();
     new OperationMetrics(meter);
 
@@ -76,8 +76,6 @@ describe("OperationMetrics", () => {
       "restore.count",
     ]);
     expect(Array.from(histograms.keys()).sort()).toEqual([
-      "backup.duration",
-      "cleanup.duration",
       "restore.duration",
     ]);
     for (const histogram of histograms.values()) {
@@ -97,35 +95,29 @@ describe("OperationMetrics", () => {
     }
   });
 
-  it("records backup count and duration with the result attribute", () => {
-    const { meter, counters, histograms } = createFakeMeter();
+  it("records backup count with the result attribute", () => {
+    const { meter, counters } = createFakeMeter();
     const metrics = new OperationMetrics(meter);
 
-    metrics.recordBackup("success", 12.5);
+    metrics.recordBackup("success");
     metrics.recordBackup("failure");
 
     expect(counters.get("backup.count")?.values).toEqual([
       { value: 1, attributes: { result: "success" } },
       { value: 1, attributes: { result: "failure" } },
     ]);
-    expect(histograms.get("backup.duration")?.values).toEqual([
-      { value: 12.5, attributes: { result: "success" } },
-    ]);
   });
 
-  it("records cleanup count and duration with the result attribute", () => {
-    const { meter, counters, histograms } = createFakeMeter();
+  it("records cleanup count with the result attribute", () => {
+    const { meter, counters } = createFakeMeter();
     const metrics = new OperationMetrics(meter);
 
-    metrics.recordCleanup("failure", 3);
+    metrics.recordCleanup("failure");
     metrics.recordCleanup("success");
 
     expect(counters.get("cleanup.count")?.values).toEqual([
       { value: 1, attributes: { result: "failure" } },
       { value: 1, attributes: { result: "success" } },
-    ]);
-    expect(histograms.get("cleanup.duration")?.values).toEqual([
-      { value: 3, attributes: { result: "failure" } },
     ]);
   });
 
@@ -164,11 +156,11 @@ function createFakeRecorder(): {
   return {
     calls,
     recorder: {
-      recordBackup: (result, durationSeconds) => {
-        calls.push({ operation: "backup", result, durationSeconds });
+      recordBackup: (result) => {
+        calls.push({ operation: "backup", result });
       },
-      recordCleanup: (result, durationSeconds) => {
-        calls.push({ operation: "cleanup", result, durationSeconds });
+      recordCleanup: (result) => {
+        calls.push({ operation: "cleanup", result });
       },
       recordRestore: (result, durationSeconds, reason) => {
         calls.push({ operation: "restore", result, durationSeconds, reason });
@@ -185,7 +177,7 @@ function lifecycle(
 }
 
 describe("OperationTracker", () => {
-  it("measures backup and cleanup durations between started and finished events", () => {
+  it("records backup and cleanup counts without duration between started and finished events", () => {
     const { recorder, calls } = createFakeRecorder();
     let now = 1000;
     const tracker = new OperationTracker(recorder, () => now);
@@ -198,8 +190,8 @@ describe("OperationTracker", () => {
     tracker.onEvent(lifecycle("cleanup_finished", { result: "failure" }));
 
     expect(calls).toEqual([
-      { operation: "backup", result: "success", durationSeconds: 3.5 },
-      { operation: "cleanup", result: "failure", durationSeconds: 1.5 },
+      { operation: "backup", result: "success" },
+      { operation: "cleanup", result: "failure" },
     ]);
   });
 
@@ -228,14 +220,14 @@ describe("OperationTracker", () => {
     ]);
   });
 
-  it("records counts without duration when a start event was missed", () => {
+  it("records counts regardless of start events", () => {
     const { recorder, calls } = createFakeRecorder();
     const tracker = new OperationTracker(recorder);
 
     tracker.onEvent(lifecycle("backup_finished", { result: "failure" }), 500);
 
     expect(calls).toEqual([
-      { operation: "backup", result: "failure", durationSeconds: undefined },
+      { operation: "backup", result: "failure" },
     ]);
   });
 
